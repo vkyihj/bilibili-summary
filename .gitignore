@@ -1,0 +1,17 @@
+# 真实配置（含 cookie / API key）—— 不进 git
+config.sh
+
+# 运行时产物
+videos/
+cache/
+models/
+*.log
+*.tmp
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+
+# Python 缓存
+__pycache__/
+*.pyc

@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  bili.sh —— B站视频总结工具（交互式入口）
+#
+#  用法：
+#    ./bili.sh                    交互菜单
+#    ./bili.sh BV1xxxxxxxxx       直接总结一条视频（也接受链接/短链）
+#    ./bili.sh config             修改配置（交互）
+#    ./bili.sh config list        列出配置（私密项脱敏）
+#    ./bili.sh config set K V     直接改一项
+#    ./bili.sh doctor             环境自检
+#
+#  说明：
+#    - 真实凭据只存在于 config.sh（.gitignore 里），模板是 config.example.sh
+#    - 首次运行会自动从模板生成 config.sh
+# =============================================================================
+set -uo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PROJECT_DIR
+CONFIG="$PROJECT_DIR/config.sh"
+EXAMPLE="$PROJECT_DIR/config.example.sh"
+PY="${PYTHON:-python3}"
+
+if [ -t 1 ]; then
+  C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'
+  C_DIM=$'\033[2m'; C_B=$'\033[1m'; C_OFF=$'\033[0m'
+else
+  C_OK=; C_WARN=; C_ERR=; C_DIM=; C_B=; C_OFF=
+fi
+
+ok()   { printf '%s✅%s %s\n' "$C_OK" "$C_OFF" "$*"; }
+warn() { printf '%s⚠️ %s%s\n' "$C_WARN" "$*" "$C_OFF"; }
+err()  { printf '%s❌ %s%s\n' "$C_ERR" "$*" "$C_OFF" >&2; }
+dim()  { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
+
+ask() {          # ask "提示" → 返回 0=是 / 1=否
+  local prompt="$1" answer
+  read -r -p "$prompt" answer || return 1
+  case "${answer:-y}" in
+    y|Y|yes|YES|"") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_config() {
+  if [ ! -f "$CONFIG" ]; then
+    cp "$EXAMPLE" "$CONFIG" || { err "无法生成 config.sh"; exit 1; }
+    chmod 600 "$CONFIG" 2>/dev/null || true
+    printf '\n%s首次运行：已从模板生成 config.sh%s\n' "$C_B" "$C_OFF"
+    dim "  下一步：填 B站 cookie（菜单 2），否则接口会返回 -101"
+    dim "  文件：$CONFIG"
+  fi
+}
+
+load_config() {
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+  export OUTPUT_DIR CACHE_DIR
+  export BILI_COOKIE BILI_SESSDATA BILI_BILI_JCT BILI_DEDEUSERID BILI_BUVID3 BILI_BUVID4
+  export LLM_ENABLE LLM_BASE_URL LLM_API_KEY LLM_MODEL LLM_TEMPERATURE \
+         LLM_MAX_TOKENS LLM_TIMEOUT LLM_RETRIES LLM_ON_OFFICIAL LLM_MODE LLM_STYLE LLM_THINKING \
+         LLM_REASONING_EFFORT LLM_EXTRA_BODY \
+         LLM_DIRECT_MAX_CHARS LLM_CHUNK_CHARS LLM_CHUNK_SUMMARY_CHARS
+  export ASR_ENABLE ASR_ENGINE ASR_LANG ASR_BIN ASR_MODEL_PATH ASR_CMD \
+         ASR_BASE_URL ASR_API_KEY ASR_MODEL ASR_TIMEOUT
+  export AUTO_ASR KEEP_AUDIO VERBOSE
+  # 相对路径按项目目录解析（config.sh 里默认写的是 videos / cache）
+  case "$OUTPUT_DIR" in
+    /*) ;;
+    "") OUTPUT_DIR="$PROJECT_DIR/videos" ;;
+    *) OUTPUT_DIR="$PROJECT_DIR/${OUTPUT_DIR#./}" ;;
+  esac
+  case "$CACHE_DIR" in
+    /*) ;;
+    "") CACHE_DIR="$PROJECT_DIR/cache" ;;
+    *) CACHE_DIR="$PROJECT_DIR/${CACHE_DIR#./}" ;;
+  esac
+  mkdir -p "$OUTPUT_DIR" "$CACHE_DIR" 2>/dev/null || true
+}
+
+usage() {
+  cat <<EOF
+${C_B}B站视频总结${C_OFF}
+
+  bili                          交互菜单（未设别名时用 bash bili.sh）
+  bili <BV号|链接> [--llm|--no-llm] [--mode M]
+                                直接总结；--llm 强制再跑自己的 LLM；
+                                --mode 指定 brief/notes/comment/narrative/qa
+  bili <BV1> <BV2> ... [选项]   批量总结（自动去重，失败的继续跑后面的）
+  bili config [list|set]        改配置 / 看配置
+  bili doctor                   环境自检
+
+产物：${OUTPUT_DIR:-$PROJECT_DIR/videos}/<标题>_<BV号>_<时间>/
+  summary.md        官方 AI 总结（摘要 + 时间戳提纲）
+  transcript.txt    逐句字幕（给 LLM 用）
+  summary_llm_<模式>.md  自己的 LLM 总结（可选）
+  meta.json         原始接口数据
+EOF
+}
+
+# ---------------------------------------------------------------- 总结一条视频
+
+llm_choice() {      # $1=命令行偏好 always|never|""  $2=配置值  $3=交互提示
+  case "${1:-}" in
+    always) return 0 ;;
+    never)  return 1 ;;
+  esac
+  case "${2:-ask}" in
+    always) return 0 ;;
+    never)  return 1 ;;
+  esac
+  [ -t 0 ] && ask "${3:-要用 LLM 再总结一版吗？[y/N] }"
+}
+
+llm_summarize() {   # $1=outdir $2=title $3=源文件 $4=模式（可空，回落到 LLM_MODE）
+  local outdir="$1" title="$2" src="$3" mode="${4:-${LLM_MODE:-brief}}"
+  local out="$outdir/summary_llm_${mode}.md"
+  local -a chap_args=()
+  [ -f "$outdir/chapters.json" ] && chap_args=(--chapters "$outdir/chapters.json")
+  if [ "${LLM_ENABLE:-0}" != "1" ]; then
+    warn "config.sh 里 LLM_ENABLE=0，跳过 LLM 总结"
+    return 0
+  fi
+  if [ -z "${LLM_MODEL:-}" ] || [ -z "${LLM_BASE_URL:-}" ]; then
+    warn "LLM 未配置（LLM_BASE_URL / LLM_MODEL 为空）"
+    dim "  去菜单 2 填，或用 ./bili.sh config set LLM_MODEL <模型名>"
+    return 0
+  fi
+  echo
+  echo "▶ 调用 LLM 生成自己的总结…"
+  echo "   模型：$LLM_MODEL · 模式：$mode"
+  if "$PY" "$PROJECT_DIR/bin/summarize.py" \
+        --in "$src" --out "$out" --title "$title" \
+        --duration "${DURATION:-0}" --mode "$mode" "${chap_args[@]}"; then
+    ok "已生成 $out"
+  else
+    err "LLM 总结失败（上面的报错为准）"
+  fi
+}
+
+asr_flow() {        # $1=outdir $2=bvid $3=title
+  local outdir="$1" bvid="$2" title="$3" audio
+  echo
+  echo "▶ 下载音频并转写…"
+  if ! audio="$("$PY" "$PROJECT_DIR/bin/bili_audio.py" "$bvid" --cache "$CACHE_DIR")"; then
+    err "取音频失败"
+    return 1
+  fi
+  if ! "$PY" "$PROJECT_DIR/bin/asr.py" --audio "$audio" --out "$outdir/transcript.txt"; then
+    err "转写失败"
+    return 1
+  fi
+  ok "转写完成：$outdir/transcript.txt"
+  [ "${KEEP_AUDIO:-0}" = "1" ] || rm -f "$audio"
+
+  if [ -n "$title" ] && ask "用 LLM 把转写整理成总结？[Y/n] "; then
+    llm_summarize "$outdir" "$title" "$outdir/transcript.txt"
+  fi
+}
+
+summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
+  local target="${1:-}" llm_pref="${2:-}" mode_pref="${3:-}" outdir rc
+  if [ -z "$target" ]; then
+    read -r -p "BV号 / 链接 / b23.tv 短链：" target
+  fi
+  [ -z "$target" ] && { warn "没有输入，已取消"; return 1; }
+
+  echo
+  echo "▶ 取 B站官方数据（总结 / 提纲 / 字幕）…"
+  outdir="$("$PY" "$PROJECT_DIR/bin/bili_api.py" "$target" --out "$OUTPUT_DIR")"
+  rc=$?
+  case $rc in
+    0) : ;;
+    2) err "视频不存在或链接认不出来"; return 2 ;;
+    3) err "登录态失效：去菜单 2 更新 BILI_SESSDATA"; return 3 ;;
+    4) : ;;                       # 没有官方总结，但可能拿到字幕
+    *) err "接口异常（退出码 $rc）"; return "$rc" ;;
+  esac
+  [ -z "$outdir" ] && { err "没有拿到产物目录"; return 1; }
+
+  local OK=0 HAS_SUMMARY=0 HAS_TRANSCRIPT=0 TITLE="" REASON="" \
+        TRANSCRIPT_PATH="" TRANSCRIPT_TS_PATH="" SUMMARY_PATH="" BVID="" DURATION=0
+  eval "$("$PY" "$PROJECT_DIR/bin/cfg.py" status "$outdir")"
+
+  echo
+  echo "   ${C_B}${TITLE}${C_OFF}"
+  dim "   $outdir"
+
+  if [ "${HAS_SUMMARY:-0}" = "1" ]; then
+    ok "官方 AI 总结已保存：${SUMMARY_PATH##*/}"
+    if llm_choice "$llm_pref" "${LLM_ON_OFFICIAL:-ask}" \
+                   "官方已有 AI 总结，要再用你自己的 LLM 总结一版吗？[y/N] "; then
+      local src="${TRANSCRIPT_TS_PATH:-$TRANSCRIPT_PATH}"
+      # 没有字幕时，用自己的话重写官方摘要本身
+      [ -n "$src" ] || src="$SUMMARY_PATH"
+      llm_summarize "$outdir" "$TITLE" "$src" "$mode_pref"
+    fi
+    return 0
+  fi
+
+  if [ "${HAS_TRANSCRIPT:-0}" = "1" ]; then
+    warn "官方没有 AI 总结，但拿到了逐句字幕"
+    if llm_choice "$llm_pref" ask "用 LLM 把字幕整理成总结？[Y/n] "; then
+      llm_summarize "$outdir" "$TITLE" "${TRANSCRIPT_TS_PATH:-$TRANSCRIPT_PATH}" "$mode_pref"
+    fi
+    return 0
+  fi
+
+  warn "这条视频没有可用的总结或字幕"
+  [ -n "${REASON:-}" ] && dim "   原因：$REASON"
+  if [ "${ASR_ENABLE:-0}" = "1" ]; then
+    if [ "${AUTO_ASR:-0}" = "1" ] || ask "启用 ASR 转写（可能很慢）？[y/N] "; then
+      asr_flow "$outdir" "$BVID" "$TITLE"
+      return $?
+    fi
+  else
+    dim "   想转写：菜单 2 → 启用 ASR（ASR_ENABLE=1），或改用一个有字幕的视频"
+  fi
+  return 4
+}
+
+# ---------------------------------------------------------------- 批量
+
+batch_collect() {   # 交互：逐行读入，空行开始
+  echo "${C_B}批量总结${C_OFF}"
+  dim "  粘贴 BV 号 / 链接，空格、逗号或换行分隔；空行开始"
+  local line tok
+  local -a all=()
+  while IFS= read -r line; do
+    [ -z "${line//[[:space:]]/}" ] && break
+    for tok in ${line//,/ }; do
+      [ -n "$tok" ] && all+=("$tok")
+    done
+  done
+  if [ ${#all[@]} -eq 0 ]; then
+    warn "没有输入"
+    return 1
+  fi
+  batch_summarize "" "" "${all[@]}"
+}
+
+batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
+  local pref="${1:-}" mode="${2:-}"; shift 2
+  if [ $# -eq 0 ]; then
+    warn "没有可总结的目标"
+    return 2
+  fi
+
+  # 去重（保持顺序），顺带拆开逗号
+  local -a list=() failed=()
+  local -A seen=()
+  local raw part
+  for raw in "$@"; do
+    for part in ${raw//,/ }; do
+      [ -z "$part" ] && continue
+      [ -n "${seen[$part]:-}" ] && continue
+      seen[$part]=1
+      list+=("$part")
+    done
+  done
+
+  # 批量只问一次；LLM 关闭时直接不跑
+  if [ -z "$pref" ]; then
+    if [ "${LLM_ENABLE:-0}" != "1" ]; then
+      pref=never
+    elif [ -t 0 ]; then
+      ask "对每个视频都用 LLM 再总结一版？[Y/n] " || pref=never
+    fi
+  fi
+
+  local total=${#list[@]} i=0 good=0 bad=0 t
+  echo
+  echo "${C_B}共 ${total} 个视频${C_OFF}  ${C_DIM}模式 ${mode:-${LLM_MODE:-brief}}${C_OFF}"
+  for t in "${list[@]}"; do
+    i=$((i + 1))
+    echo
+    printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
+    if summarize_target "$t" "$pref" "$mode"; then
+      good=$((good + 1))
+    else
+      bad=$((bad + 1)); failed+=("$t")
+    fi
+  done
+
+  echo
+  if [ "$bad" -eq 0 ]; then
+    ok "全部完成：$good 个"
+    return 0
+  fi
+  warn "完成：成功 $good 个 · 失败 $bad 个"
+  for t in "${failed[@]}"; do dim "   失败：$t"; done
+  return 1
+}
+
+# ---------------------------------------------------------------- 自检
+
+doctor() {
+  local bad=0
+  echo "${C_B}环境自检${C_OFF}"
+  echo
+
+  for cmd in python3 ffmpeg git; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+      ok "$cmd：$(command -v "$cmd")"
+    else
+      err "$cmd：未安装"; bad=1
+    fi
+  done
+
+  if [ -f "$CONFIG" ]; then
+    ok "config.sh 存在"
+  else
+    err "config.sh 不存在（运行 ./bili.sh 生成）"; bad=1
+  fi
+
+  if [ -n "${BILI_COOKIE:-}" ]; then
+    ok "B站 cookie 已填（整段粘贴，${#BILI_COOKIE} 字符，运行时自动截取）"
+  elif [ -n "${BILI_SESSDATA:-}" ]; then
+    ok "B站 cookie 已填（分字段，SESSDATA ${#BILI_SESSDATA} 字符）"
+  else
+    err "B站 cookie 未填：conclusion 接口会返回 -101"; bad=1
+  fi
+
+  if [ "${LLM_ENABLE:-0}" = "1" ]; then
+    if [ -n "${LLM_BASE_URL:-}" ] && [ -n "${LLM_MODEL:-}" ] && [ -n "${LLM_API_KEY:-}" ]; then
+      ok "LLM：$LLM_MODEL @ $LLM_BASE_URL"
+    else
+      warn "LLM_ENABLE=1 但配置不全（BASE_URL / MODEL / API_KEY）"
+    fi
+  else
+    dim "LLM 已关闭"
+  fi
+
+  if [ "${ASR_ENABLE:-0}" = "1" ]; then
+    if [ "${ASR_ENGINE:-local}" = "cloud" ]; then
+      [ -n "${ASR_BASE_URL:-}" ] && [ -n "${ASR_API_KEY:-}" ] \
+        && ok "ASR：cloud $ASR_MODEL" || warn "云端 ASR 配置不全"
+    else
+      local bin="${ASR_BIN:-$(command -v whisper-cli || true)}"
+      if [ -n "$bin" ] && [ -x "$bin" ]; then ok "ASR：$bin"; else warn "ASR 已开启但找不到 whisper-cli"; fi
+      [ -f "${ASR_MODEL_PATH:-/nonexistent}" ] && ok "模型：$ASR_MODEL_PATH" \
+        || warn "模型文件不存在：${ASR_MODEL_PATH:-未设置}"
+    fi
+  else
+    dim "ASR 已关闭"
+  fi
+
+  if [ -w "$OUTPUT_DIR" ]; then ok "产物目录可写：$OUTPUT_DIR"; else err "产物目录不可写：$OUTPUT_DIR"; bad=1; fi
+
+  if [ -d "$PROJECT_DIR/.git" ]; then
+    local n; n=$(git -C "$PROJECT_DIR" status --porcelain 2>/dev/null | wc -l)
+    ok "git 仓库已初始化（$n 个未提交改动）"
+  else
+    dim "未初始化 git"
+  fi
+
+  echo
+  [ "$bad" = "0" ] && ok "自检通过" || warn "自检发现问题，见上"
+  return 0
+}
+
+# ---------------------------------------------------------------- 菜单
+
+menu() {
+  if [ ! -t 0 ]; then
+    usage; return 1
+  fi
+  while true; do
+    echo
+    echo "${C_B}B站视频总结${C_OFF}  ${C_DIM}$PROJECT_DIR${C_OFF}"
+    echo "  1) 总结一条视频"
+    echo "  2) 批量总结（多个 BV）"
+    echo "  3) 修改配置"
+    echo "  4) 查看当前配置"
+    echo "  5) 环境自检"
+    echo "  0) 退出"
+    local ch
+    read -r -p "选择：" ch || return 0
+    case "$ch" in
+      1) summarize_target ;;
+      2) batch_collect ;;
+      3) "$PY" "$PROJECT_DIR/bin/cfg.py" menu ;;
+      4) "$PY" "$PROJECT_DIR/bin/cfg.py" list ;;
+      5) doctor ;;
+      0|q|"") return 0 ;;
+      *) warn "无效选择" ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- 入口
+
+ensure_config
+load_config
+
+cmd="${1:-}"
+case "$cmd" in
+  ""|menu)          menu ;;
+  -h|--help|help)   usage ;;
+  config)
+    shift
+    case "${1:-menu}" in
+      ""|menu) "$PY" "$PROJECT_DIR/bin/cfg.py" menu ;;
+      list)    "$PY" "$PROJECT_DIR/bin/cfg.py" list ;;
+      check)   "$PY" "$PROJECT_DIR/bin/cfg.py" check ;;
+      set)
+        shift
+        if [ $# -lt 2 ]; then
+          err "用法：./bili.sh config set KEY VALUE"
+          exit 2
+        fi
+        "$PY" "$PROJECT_DIR/bin/cfg.py" set "$1" "$2" ;;
+      *) err "未知 config 子命令：$1"; exit 2 ;;
+    esac
+    ;;
+  doctor) doctor ;;
+  *)
+    _targets=()
+    _pref=""
+    _need_mode=0
+    for _a in "$@"; do
+      case "$_a" in
+        --llm)    _pref=always ;;
+        --no-llm) _pref=never ;;
+        --mode)   _need_mode=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) err "未知选项：$_a"; exit 2 ;;
+        *)
+          if [ "$_need_mode" = "1" ]; then
+            _mode="$_a"; _need_mode=0
+          else
+            _targets+=("$_a")
+          fi ;;
+      esac
+    done
+    if [ "${_need_mode:-0}" = "1" ]; then
+      err "--mode 缺少取值（brief/notes/narrative/qa）"; exit 2
+    fi
+    case "${_mode:-}" in
+      ""|brief|notes|comment|narrative|qa) ;;
+      *) err "未知模式：$_mode（可选 brief/notes/comment/narrative/qa）"; exit 2 ;;
+    esac
+    if [ ${#_targets[@]} -eq 0 ]; then
+      err "没有输入 BV 号或链接"; exit 2
+    elif [ ${#_targets[@]} -eq 1 ]; then
+      summarize_target "${_targets[0]}" "$_pref" "${_mode:-}"
+    else
+      batch_summarize "$_pref" "${_mode:-}" "${_targets[@]}"
+    fi
+    ;;
+esac
