@@ -64,6 +64,7 @@ bili BV1xxxxxxxxx --mode notes  # 指定本次输出结构（产物按模式分�
 bili BV1xxxxxxxxx --mode comment # 评论区复习版，适合看完后查漏补缺
 bili BV1x BV2y BV3z           # 批量总结（空格/逗号分隔，自动去重）
 bili BV1x BV2y --llm          # 批量时统一用自己的 LLM 总结
+bili BV1x BV2y --jobs 2       # 批量并发（1-4，默认 1）
 bili BV1xxxxxxxxx --json | python3 -m json.tool   # 机器可读输出
 bili BV1xxxxxxxxx --retries 0                     # 本次不重试（默认 2 次）
 bili BV1xxxxxxxxx --all-p                         # 处理全部分P
@@ -80,6 +81,10 @@ bili doctor                   # 环境自检
 
 批量时按顺序逐个处理：单个失败不会中断后面的，重复目标自动去掉，结尾汇总成功与失败。
 LLM 是否启用只问一次（或用 `--llm` / `--no-llm` 直接指定），不会每个视频都弹一次询问。
+
+`--jobs N`（1-4，默认 1）并发处理批量目标；每个任务的完整输出写在
+`cache/logs/<时间>-<序号>.log`，主进程只打印进度与结果。失败的任务不中断其余任务，
+`--json` 的结果仍按输入顺序排列。
 
 加 `--json` 时 stdout 只输出一个 JSON 对象，进度与错误全部走 stderr，单条与批量结构一致：
 

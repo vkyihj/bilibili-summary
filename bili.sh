@@ -31,6 +31,7 @@ fi
 
 JSON_MODE=0
 IN_BATCH=0
+JOBS=1
 for _arg in "$@"; do
   [ "$_arg" = "--json" ] && JSON_MODE=1
 done
@@ -104,6 +105,7 @@ ${C_B}B站视频总结${C_OFF}
                                 直接总结；--llm 强制再跑自己的 LLM；
                                 --mode 指定 brief/notes/comment/narrative/qa
   bili <BV1> <BV2> ... [选项]   批量总结（自动去重，失败的继续跑后面的）
+                                --jobs N 并发处理（1-4，默认 1）
                                 加 --json 时 stdout 只输出机器可读结果
                                 --retries N 覆盖 LLM 与 B站接口的重试次数（0 关闭）
   bili config [list|set]        改配置 / 看配置
@@ -319,11 +321,14 @@ summarize_pages() {  # $1=目标 $2=LLM 偏好 $3=模式 $4=页码 spec（all / 
 
 # ---------------------------------------------------------------- JSON 汇总
 
-json_record() {   # $1=target $2=exit $3=秒数
+json_record() {   # $1=target $2=exit $3=秒数 [$4=序号]
   [ "${JSON_MODE:-0}" = "1" ] || return 0
   local seq outdir="${LAST_OUTDIR:-}" llm="${LAST_LLM_PATH:-}"
-  JSON_SEQ=$((JSON_SEQ + 1))
-  seq=$(printf '%04d' "$JSON_SEQ")
+  seq="${4:-}"
+  if [ -z "$seq" ]; then
+    JSON_SEQ=$((JSON_SEQ + 1))
+    seq=$(printf '%04d' "$JSON_SEQ")
+  fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$outdir" "$llm" > "$JSON_TMP_DIR/$seq.meta"
   if [ -n "$outdir" ] && [ -f "$outdir/result.json" ]; then
     cp "$outdir/result.json" "$JSON_TMP_DIR/$seq.result.json"
@@ -357,6 +362,28 @@ batch_collect() {   # 交互：逐行读入，空行开始
   batch_summarize "" "" "${all[@]}"
 }
 
+batch_wait_one() {  # 等待一个后台任务并结算
+  local pid rc k nt
+  wait -n -p pid
+  rc=$?
+  for k in "${!BATCH_PIDS[@]}"; do
+    if [ "${BATCH_PIDS[$k]}" = "$pid" ]; then
+      nt="${BATCH_NAMES[$k]}"
+      unset 'BATCH_PIDS[k]' 'BATCH_NAMES[k]'
+      if [ "$rc" -eq 0 ]; then
+        BATCH_GOOD=$((BATCH_GOOD + 1))
+        printf '  %s %s\n' "$C_OK✅$C_OFF" "$nt"
+      else
+        BATCH_BAD=$((BATCH_BAD + 1))
+        BATCH_FAILED+=("$nt")
+        printf '  %s %s（退出码 %s）\n' "$C_ERR❌$C_OFF" "$nt" "$rc"
+      fi
+      return 0
+    fi
+  done
+  return 1
+}
+
 batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
   local pref="${1:-}" mode="${2:-}"; shift 2
   if [ $# -eq 0 ]; then
@@ -386,23 +413,52 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     fi
   fi
 
-  local total=${#list[@]} i=0 good=0 bad=0 t t0 rc
+  local total=${#list[@]} i=0 good=0 bad=0 t t0 rc idx log
   IN_BATCH=1
   echo
   echo "${C_B}共 ${total} 个视频${C_OFF}  ${C_DIM}模式 ${mode:-${LLM_MODE:-brief}}${C_OFF}"
-  for t in "${list[@]}"; do
-    i=$((i + 1))
-    echo
-    printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
-    t0=$(date +%s)
-    summarize_target "$t" "$pref" "$mode"; rc=$?
-    json_record "$t" "$rc" "$(( $(date +%s) - t0 ))"
-    if [ "$rc" -eq 0 ]; then
-      good=$((good + 1))
-    else
-      bad=$((bad + 1)); failed+=("$t")
-    fi
-  done
+  if [ "${JOBS:-1}" -gt 1 ]; then
+    dim "   并发 $JOBS（日志：$CACHE_DIR/logs）"
+    mkdir -p "$CACHE_DIR/logs"
+    BATCH_PIDS=(); BATCH_NAMES=(); BATCH_FAILED=()
+    BATCH_GOOD=0; BATCH_BAD=0
+    for t in "${list[@]}"; do
+      i=$((i + 1))
+      while [ "${#BATCH_PIDS[@]}" -ge "$JOBS" ]; do
+        batch_wait_one || break
+      done
+      idx=$(printf '%04d' "$i")
+      log="$CACHE_DIR/logs/$(date +%Y%m%d-%H%M%S)-$idx.log"
+      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
+      (
+        t0=$(date +%s)
+        summarize_target "$t" "$pref" "$mode" >"$log" 2>&1; rc=$?
+        json_record "$t" "$rc" "$(( $(date +%s) - t0 ))" "$idx"
+        exit "$rc"
+      ) &
+      BATCH_PIDS+=("$!"); BATCH_NAMES+=("$t")
+    done
+    while [ "${#BATCH_PIDS[@]}" -gt 0 ]; do
+      batch_wait_one || break
+    done
+    good=$BATCH_GOOD; bad=$BATCH_BAD
+    for t in "${BATCH_FAILED[@]}"; do failed+=("$t"); done
+    dim "   任务日志：$CACHE_DIR/logs"
+  else
+    for t in "${list[@]}"; do
+      i=$((i + 1))
+      echo
+      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
+      t0=$(date +%s)
+      summarize_target "$t" "$pref" "$mode"; rc=$?
+      json_record "$t" "$rc" "$(( $(date +%s) - t0 ))"
+      if [ "$rc" -eq 0 ]; then
+        good=$((good + 1))
+      else
+        bad=$((bad + 1)); failed+=("$t")
+      fi
+    done
+  fi
 
   IN_BATCH=0
   echo
@@ -544,10 +600,12 @@ case "$cmd" in
     _retries=""
     _page=""
     _pages=""
+    _jobs=""
     _need_mode=0
     _need_retries=0
     _need_page=0
     _need_pages=0
+    _need_jobs=0
     for _a in "$@"; do
       case "$_a" in
         --llm)    _pref=always ;;
@@ -558,6 +616,7 @@ case "$cmd" in
         --all-p)   _pages="all" ;;
         --page)    _need_page=1 ;;
         --pages)   _need_pages=1 ;;
+        --jobs)    _need_jobs=1 ;;
         -h|--help) usage; exit 0 ;;
         -*) err "未知选项：$_a"; exit 2 ;;
         *)
@@ -567,6 +626,8 @@ case "$cmd" in
             _page="$_a"; _need_page=0
           elif [ "$_need_pages" = "1" ]; then
             _pages="$_a"; _need_pages=0
+          elif [ "$_need_jobs" = "1" ]; then
+            _jobs="$_a"; _need_jobs=0
           elif [ "$_need_mode" = "1" ]; then
             _mode="$_a"; _need_mode=0
           else
@@ -585,6 +646,18 @@ case "$cmd" in
     fi
     if [ "${_need_pages:-0}" = "1" ]; then
       err "--pages 缺少取值（如 --pages 1,3-5 或 all）"; exit 2
+    fi
+    if [ "${_need_jobs:-0}" = "1" ]; then
+      err "--jobs 缺少取值（1-4）"; exit 2
+    fi
+    if [ -n "${_jobs:-}" ]; then
+      case "$_jobs" in
+        *[!0-9]*) err "--jobs 只能是 1-4：$_jobs"; exit 2 ;;
+      esac
+      if [ "$_jobs" -lt 1 ] || [ "$_jobs" -gt 4 ]; then
+        err "--jobs 只能是 1-4：$_jobs"; exit 2
+      fi
+      JOBS="$_jobs"
     fi
     if [ -n "${_page:-}" ] && [ -n "${_pages:-}" ]; then
       err "--page 与 --pages/--all-p 不能同时使用"; exit 2
