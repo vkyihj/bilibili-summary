@@ -369,6 +369,29 @@ def safe_name(text: str, limit: int = 60) -> str:
     return text if re.search(r"[0-9A-Za-z\u4e00-\u9fff]", text) else ""
 
 
+def parse_pages(spec: str, all_pages: list[int]) -> set[int]:
+    """'all' / '1,3-5' → 页码集合；非法输入返回空集。"""
+    if not spec or spec.strip().lower() == "all":
+        return set(all_pages)
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                lo, hi = int(a), int(b)
+                if lo > hi:
+                    return set()
+                out.update(range(lo, hi + 1))
+            else:
+                out.add(int(part))
+        except ValueError:
+            return set()
+    return out
+
+
 def pick_outdir(root: str, title: str, bvid: str) -> str:
     """目录名：<标题>_<BV号>_<抓取时间>。
 
@@ -406,6 +429,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="取 B站官方 AI 总结/字幕")
     ap.add_argument("target")
     ap.add_argument("--page", type=int, default=0)
+    ap.add_argument("--list-pages", action="store_true",
+                    help="只列出分P（page<TAB>标题），不落盘")
+    ap.add_argument("--pages", default="",
+                    help="配合 --list-pages：all 或 1,3-5")
     ap.add_argument("--out", default=os.environ.get("OUTPUT_DIR", "videos"))
     ap.add_argument("--json", action="store_true", help="打印原始 data，不落盘")
     args = ap.parse_args()
@@ -427,6 +454,16 @@ def main() -> int:
         cid = page.get("cid") or v.get("cid")
         mid = (v.get("owner") or {}).get("mid", 0)
 
+        if args.list_pages:
+            nums = [int(p.get("page") or 0) for p in pages]
+            chosen = parse_pages(args.pages, nums)
+            if not chosen:
+                raise BiliError(6, f"分P 选择无效：{args.pages}")
+            for p in pages:
+                if int(p.get("page") or 0) in chosen:
+                    print(f"{p.get('page')}\t{p.get('part') or ''}")
+            return 0
+
         mix = wbi_mixin(cookie)
         judge = fetch_judge(bvid, cid, mid, cookie, mix)
         data = fetch_conclusion(bvid, cid, mid, cookie, mix)
@@ -447,13 +484,29 @@ def main() -> int:
         summary = (model.get("summary") or "").strip()
         inner = data.get("code")
 
-        outdir = pick_outdir(args.out, v.get("title", ""), bvid)
+        multi = len(pages) > 1
+        root = pick_outdir(args.out, v.get("title", ""), bvid)
+        if multi:
+            outdir = os.path.join(root, f"P{page.get('page') or 1}")
+        else:
+            outdir = root
         os.makedirs(outdir, exist_ok=True)
+        if multi:
+            with open(os.path.join(root, "video.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "bvid": bvid, "title": v.get("title", ""),
+                    "pages": [{"page": p.get("page"), "cid": p.get("cid"),
+                               "part": p.get("part") or "",
+                               "duration": p.get("duration") or 0}
+                              for p in pages],
+                }, f, ensure_ascii=False, indent=2)
         result = {
             "ok": False, "bvid": bvid, "title": v.get("title", ""),
             "outdir": outdir, "has_summary": False, "has_transcript": False,
             "coverage": round(cov, 3), "judge": judge, "lan": lan,
             "duration": dur, "reason": "",
+            "page": page.get("page") or 1,
+            "part": page.get("part") or "",
         }
 
         if inner == 0 and summary:

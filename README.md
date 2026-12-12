@@ -66,6 +66,9 @@ bili BV1x BV2y BV3z           # 批量总结（空格/逗号分隔，自动去�
 bili BV1x BV2y --llm          # 批量时统一用自己的 LLM 总结
 bili BV1xxxxxxxxx --json | python3 -m json.tool   # 机器可读输出
 bili BV1xxxxxxxxx --retries 0                     # 本次不重试（默认 2 次）
+bili BV1xxxxxxxxx --all-p                         # 处理全部分P
+bili BV1xxxxxxxxx --page 2                        # 只处理 P2
+bili BV1xxxxxxxxx --pages 1,3-5                   # 指定多个分P
 bili https://b23.tv/xxxxxxx   # 支持完整链接与短链
 bili config                   # 交互式修改配置
 bili config list              # 查看配置（密钥脱敏）
@@ -98,6 +101,30 @@ LLM 是否启用只问一次（或用 `--llm` / `--no-llm` 直接指定），不
 
 `--retries N` 同时覆盖 LLM 与 B站接口的重试次数：默认 2，`0` 表示不重试；
 非法值在参数解析阶段直接报错。
+
+多 P 视频的产物按“一个视频一个目录、P 放子目录”组织：
+
+```
+videos/<标题>_<BV>_<时间>/
+├── video.json          # 标题、BV、全部分P 列表
+├── P1/
+│   ├── summary.md
+│   └── transcript_ts.txt
+└── P2/
+```
+
+单 P 视频保持原有平铺结构，不变。
+
+交互菜单里选「1) 总结一条视频」时，遇到多 P 会先问一次：
+
+```
+检测到 37 个分P
+1) 只处理 P1
+2) 全部分P
+3) 指定页码（如 1,3-5）
+```
+
+菜单里的批量总结仍按“视频”处理，多 P 只取默认页；需要全量请用 `--all-p`。
 
 ### 总结来源与 LLM 的三种控制方式
 

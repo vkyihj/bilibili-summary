@@ -30,6 +30,7 @@ else
 fi
 
 JSON_MODE=0
+IN_BATCH=0
 for _arg in "$@"; do
   [ "$_arg" = "--json" ] && JSON_MODE=1
 done
@@ -98,6 +99,8 @@ ${C_B}B站视频总结${C_OFF}
 
   bili                          交互菜单（未设别名时用 bash bili.sh）
   bili <BV号|链接> [--llm|--no-llm] [--mode M] [--json] [--retries N]
+  bili <BV号|链接> --all-p | --page N | --pages 1,3-5
+                                分P处理，产物在 <视频目录>/P<N>/
                                 直接总结；--llm 强制再跑自己的 LLM；
                                 --mode 指定 brief/notes/comment/narrative/qa
   bili <BV1> <BV2> ... [选项]   批量总结（自动去重，失败的继续跑后面的）
@@ -176,16 +179,40 @@ asr_flow() {        # $1=outdir $2=bvid $3=title
 }
 
 summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
-  local target="${1:-}" llm_pref="${2:-}" mode_pref="${3:-}" outdir rc
+  local target="${1:-}" llm_pref="${2:-}" mode_pref="${3:-}" page_pref="${4:-}" outdir rc
   LAST_OUTDIR=""; LAST_LLM_PATH=""
   if [ -z "$target" ]; then
     read -r -p "BV号 / 链接 / b23.tv 短链：" target
   fi
   [ -z "$target" ] && { warn "没有输入，已取消"; return 1; }
 
+  # 交互式：多 P 视频先问处理哪些分P；命令行已指定页码时跳过
+  if [ -z "$page_pref" ] && [ -z "${_pages:-}" ] && [ "${IN_BATCH:-0}" = "0" ] && [ -t 0 ]; then
+    local plist cnt choice spec
+    plist="$("$PY" "$PROJECT_DIR/bin/bili_api.py" --list-pages "$target" --pages all 2>/dev/null)" || plist=""
+    cnt=$(printf '%s\n' "$plist" | grep -c . || true)
+    if [ "${cnt:-0}" -gt 1 ]; then
+      echo
+      dim "   检测到 $cnt 个分P"
+      echo "   1) 只处理 P1"
+      echo "   2) 全部分P"
+      echo "   3) 指定页码（如 1,3-5）"
+      read -r -p "   选择 [1]：" choice
+      case "${choice:-1}" in
+        2) summarize_pages "$target" "$llm_pref" "$mode_pref" all; return $? ;;
+        3) read -r -p "   页码：" spec
+           if [ -z "$spec" ]; then warn "没有输入页码，已取消"; return 1; fi
+           summarize_pages "$target" "$llm_pref" "$mode_pref" "$spec"; return $? ;;
+        *) : ;;
+      esac
+    fi
+  fi
+
   echo
   echo "▶ 取 B站官方数据（总结 / 提纲 / 字幕）…"
-  outdir="$("$PY" "$PROJECT_DIR/bin/bili_api.py" "$target" --out "$OUTPUT_DIR")"
+  local -a api_args=("$target" --out "$OUTPUT_DIR")
+  [ -n "$page_pref" ] && api_args+=(--page "$page_pref")
+  outdir="$("$PY" "$PROJECT_DIR/bin/bili_api.py" "${api_args[@]}")"
   rc=$?
   case $rc in
     0) : ;;
@@ -236,6 +263,58 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
     dim "   想转写：菜单 2 → 启用 ASR（ASR_ENABLE=1），或改用一个有字幕的视频"
   fi
   return 4
+}
+
+# ---------------------------------------------------------------- 分 P
+
+summarize_pages() {  # $1=目标 $2=LLM 偏好 $3=模式 $4=页码 spec（all / 1,3-5）
+  local target="$1" pref="${2:-}" mode="${3:-}" spec="${4:-all}"
+  local list
+  list="$("$PY" "$PROJECT_DIR/bin/bili_api.py" --list-pages "$target" --pages "$spec")" || {
+    err "取分P列表失败：$target"; return 2; }
+  if [ -z "$list" ]; then
+    err "没有匹配的分P：$spec"
+    return 2
+  fi
+
+  local -a nums=()
+  local p part
+  while IFS=$'\t' read -r p part; do
+    [ -n "$p" ] && nums+=("$p")
+  done <<< "$list"
+
+  if [ -z "$pref" ]; then
+    if [ "${LLM_ENABLE:-0}" != "1" ]; then
+      pref=never
+    elif [ -t 0 ]; then
+      ask "对每个分P都用 LLM 总结？[Y/n] " || pref=never
+    fi
+  fi
+
+  local total=${#nums[@]} i=0 good=0 bad=0 t0 rc
+  echo
+  echo "${C_B}共 ${total} 个分P${C_OFF}"
+  for p in "${nums[@]}"; do
+    i=$((i + 1))
+    echo
+    printf '%s──── [%d/%d] P%s ────%s\n' "$C_DIM" "$i" "$total" "$p" "$C_OFF"
+    t0=$(date +%s)
+    summarize_target "$target" "$pref" "$mode" "$p"; rc=$?
+    json_record "$target" "$rc" "$(( $(date +%s) - t0 ))"
+    if [ "$rc" -eq 0 ]; then
+      good=$((good + 1))
+    else
+      bad=$((bad + 1))
+    fi
+  done
+
+  echo
+  if [ "$bad" -eq 0 ]; then
+    ok "全部分P完成：$good 个"
+    return 0
+  fi
+  warn "分P完成：成功 $good 个 · 失败 $bad 个"
+  return 1
 }
 
 # ---------------------------------------------------------------- JSON 汇总
@@ -308,6 +387,7 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
   fi
 
   local total=${#list[@]} i=0 good=0 bad=0 t t0 rc
+  IN_BATCH=1
   echo
   echo "${C_B}共 ${total} 个视频${C_OFF}  ${C_DIM}模式 ${mode:-${LLM_MODE:-brief}}${C_OFF}"
   for t in "${list[@]}"; do
@@ -324,6 +404,7 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     fi
   done
 
+  IN_BATCH=0
   echo
   if [ "$bad" -eq 0 ]; then
     ok "全部完成：$good 个"
@@ -461,8 +542,12 @@ case "$cmd" in
     _pref=""
     _mode=""
     _retries=""
+    _page=""
+    _pages=""
     _need_mode=0
     _need_retries=0
+    _need_page=0
+    _need_pages=0
     for _a in "$@"; do
       case "$_a" in
         --llm)    _pref=always ;;
@@ -470,11 +555,18 @@ case "$cmd" in
         --json)   : ;;
         --mode)   _need_mode=1 ;;
         --retries) _need_retries=1 ;;
+        --all-p)   _pages="all" ;;
+        --page)    _need_page=1 ;;
+        --pages)   _need_pages=1 ;;
         -h|--help) usage; exit 0 ;;
         -*) err "未知选项：$_a"; exit 2 ;;
         *)
           if [ "$_need_retries" = "1" ]; then
             _retries="$_a"; _need_retries=0
+          elif [ "$_need_page" = "1" ]; then
+            _page="$_a"; _need_page=0
+          elif [ "$_need_pages" = "1" ]; then
+            _pages="$_a"; _need_pages=0
           elif [ "$_need_mode" = "1" ]; then
             _mode="$_a"; _need_mode=0
           else
@@ -487,6 +579,20 @@ case "$cmd" in
     fi
     if [ "${_need_retries:-0}" = "1" ]; then
       err "--retries 缺少取值（0 表示不重试）"; exit 2
+    fi
+    if [ "${_need_page:-0}" = "1" ]; then
+      err "--page 缺少取值（如 --page 2）"; exit 2
+    fi
+    if [ "${_need_pages:-0}" = "1" ]; then
+      err "--pages 缺少取值（如 --pages 1,3-5 或 all）"; exit 2
+    fi
+    if [ -n "${_page:-}" ] && [ -n "${_pages:-}" ]; then
+      err "--page 与 --pages/--all-p 不能同时使用"; exit 2
+    fi
+    if [ -n "${_page:-}" ]; then
+      case "$_page" in
+        *[!0-9]*) err "--page 只能是正整数：$_page"; exit 2 ;;
+      esac
     fi
     if [ -n "${_retries:-}" ]; then
       case "$_retries" in
@@ -501,6 +607,11 @@ case "$cmd" in
     esac
     if [ ${#_targets[@]} -eq 0 ]; then
       err "没有输入 BV 号或链接"; exit 2
+    elif [ ${#_targets[@]} -gt 1 ] && { [ -n "${_page:-}" ] || [ -n "${_pages:-}" ]; }; then
+      err "批量暂不支持分P选择，请先单独处理"
+      exit 2
+    elif [ ${#_targets[@]} -eq 1 ] && { [ -n "${_page:-}" ] || [ -n "${_pages:-}" ]; }; then
+      summarize_pages "${_targets[0]}" "$_pref" "${_mode:-}" "${_pages:-$_page}"; _rc=$?
     elif [ ${#_targets[@]} -eq 1 ]; then
       _t0=$(date +%s)
       summarize_target "${_targets[0]}" "$_pref" "${_mode:-}"; _rc=$?

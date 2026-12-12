@@ -62,6 +62,7 @@ def build_item(meta_path: str, mode: str) -> dict:
         "transcript_ts_path": "",
         "llm_path": llm_path,
         "reason": "",
+        "part": "",
         "exit": code,
         "elapsed_sec": elapsed,
     }
@@ -81,6 +82,7 @@ def build_item(meta_path: str, mode: str) -> dict:
             "transcript_path": data.get("transcript_path", ""),
             "transcript_ts_path": data.get("transcript_ts_path", ""),
             "reason": data.get("reason", ""),
+            "part": data.get("part", ""),
         })
     if "page" in data:
         item["page"] = data.get("page")
