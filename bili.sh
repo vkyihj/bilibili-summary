@@ -32,6 +32,7 @@ fi
 JSON_MODE=0
 IN_BATCH=0
 JOBS=1
+ASK_MODE=""
 for _arg in "$@"; do
   [ "$_arg" = "--json" ] && JSON_MODE=1
 done
@@ -231,8 +232,18 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   eval "$("$PY" "$PROJECT_DIR/bin/cfg.py" status "$outdir")"
 
   echo
-  echo "   ${C_B}${TITLE}${C_OFF}"
-  dim "   $outdir"
+  echo "${C_B}预检${C_OFF}"
+  dim "  标题：${TITLE:-（未知）}"
+  dim "  官方总结：$([ "${HAS_SUMMARY:-0}" = "1" ] && echo "有" || echo "无")"
+  dim "  字幕：$([ "${HAS_TRANSCRIPT:-0}" = "1" ] && echo "有" || echo "无")"
+  if [ -n "${PAGE:-}" ]; then
+    dim "  分P：P${PAGE}${PART:+ · ${PART}}"
+  fi
+  case "${CHAPTERS:-0}" in
+    ""|*[!0-9]*) : ;;
+    *) [ "${CHAPTERS:-0}" -gt 0 ] && dim "  章节：${CHAPTERS} 段" ;;
+  esac
+  dim "  目录：$outdir"
 
   if [ "${HAS_SUMMARY:-0}" = "1" ]; then
     ok "官方 AI 总结已保存：${SUMMARY_PATH##*/}"
@@ -377,7 +388,10 @@ batch_collect() {   # 交互：逐行读入，空行开始
     *) : ;;
   esac
 
-  batch_summarize "" "" "${all[@]}"
+  ask_mode
+  ask_retries
+  ask_jobs
+  batch_summarize "" "$ASK_MODE" "${all[@]}"
 }
 
 batch_wait_one() {  # 等待一个后台任务并结算
@@ -589,7 +603,59 @@ doctor() {
   return 0
 }
 
+# ---------------------------------------------------------------- 交互选项
+
+ask_mode() {   # 设置 ASK_MODE；空串表示用配置默认
+  echo "总结模式："
+  echo "  1) brief    速读卡"
+  echo "  2) notes    完整笔记"
+  echo "  3) comment  评论区版"
+  echo "  4) narrative 短文"
+  echo "  5) qa       问答卡"
+  echo "  0) 用配置默认（${LLM_MODE:-brief}）"
+  local ch
+  read -r -p "  选择 [0]：" ch
+  case "${ch:-0}" in
+    1) ASK_MODE=brief ;;
+    2) ASK_MODE=notes ;;
+    3) ASK_MODE=comment ;;
+    4) ASK_MODE=narrative ;;
+    5) ASK_MODE=qa ;;
+    *) ASK_MODE="" ;;
+  esac
+}
+
+ask_retries() {   # 直接回车沿用配置
+  local v
+  read -r -p "重试次数 [${LLM_RETRIES:-2}]（0 关闭）：" v
+  if [ -n "$v" ]; then
+    case "$v" in
+      *[!0-9]*) warn "不是数字，沿用配置" ;;
+      *) export LLM_RETRIES="$v" BILI_RETRIES="$v" ;;
+    esac
+  fi
+}
+
+ask_jobs() {
+  local v
+  read -r -p "并发数 [1-4，默认 1]：" v
+  case "${v:-1}" in
+    1|2|3|4) JOBS="$v" ;;
+    *) warn "无效，按 1 处理"; JOBS=1 ;;
+  esac
+}
+
 # ---------------------------------------------------------------- 菜单
+
+menu_single() {
+  local target
+  read -r -p "BV号 / 链接 / b23.tv 短链：" target || return 1
+  [ -z "$target" ] && { warn "没有输入，已取消"; return 1; }
+  echo
+  ask_mode
+  ask_retries
+  summarize_target "$target" "" "$ASK_MODE"
+}
 
 menu() {
   if [ ! -t 0 ]; then
@@ -607,7 +673,7 @@ menu() {
     local ch
     read -r -p "选择：" ch || return 0
     case "$ch" in
-      1) summarize_target ;;
+      1) menu_single ;;
       2) batch_collect ;;
       3) "$PY" "$PROJECT_DIR/bin/cfg.py" menu ;;
       4) "$PY" "$PROJECT_DIR/bin/cfg.py" list ;;
