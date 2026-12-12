@@ -52,7 +52,7 @@ BILI_BILI_JCT=""
 BILI_DEDEUSERID=""
 BILI_BUVID3=""
 BILI_BUVID4=""
-# B站接口重试次数（412 风控会退避重试）；命令行 --retries N 可覆盖
+# B站接口重试次数（412 风控、-504 超时都会退避重试）；命令行 --retries N 可覆盖
 BILI_RETRIES="2"
 
 

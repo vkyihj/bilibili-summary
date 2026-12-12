@@ -116,7 +116,12 @@ def http_json(url: str, cookie: str, retries: int | None = None) -> dict:
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=25) as r:
-                return json.loads(r.read().decode("utf-8"))
+                data = json.loads(r.read().decode("utf-8"))
+                if data.get("code") == -504 and attempt < retries:
+                    log(f"接口 -504，重试 {attempt + 1}/{retries}")
+                    time.sleep(2 + attempt * 2)
+                    continue
+                return data
         except urllib.error.HTTPError as e:
             last = e
             if e.code == 412 and attempt < retries:      # 风控，退避
