@@ -35,7 +35,7 @@ UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
 def pick_audio(cid: int, bvid: str, cookie: str) -> str:
     mix = wbi_mixin(cookie)
     qs = signed({"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 0}, mix)
-    r = http_json("https://api.bilibili.com/x/player/playurl?" + qs, cookie)
+    r = http_json("https://api.bilibili.com/x/player/wbi/playurl?" + qs, cookie)
     if r.get("code") != 0:
         raise BiliError(5, f"playurl 失败：{r.get('code')} {r.get('message')}")
     dash = (r.get("data") or {}).get("dash") or {}
@@ -57,8 +57,14 @@ def download(url: str, dst: str, cookie: str) -> None:
         "Cookie": cookie,
         "Referer": "https://www.bilibili.com/",
     })
-    with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
-        shutil.copyfileobj(r, f, length=256 * 1024)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
+            shutil.copyfileobj(r, f, length=256 * 1024)
+    except urllib.error.HTTPError as e:
+        raise BiliError(5, f"音频下载被拒绝 HTTP {e.code}"
+                           "（CDN 防盗链、地区限制或链接过期）")
+    except urllib.error.URLError as e:
+        raise BiliError(5, f"音频下载失败：{e.reason}")
     size = os.path.getsize(dst)
     if size < 1024:
         raise BiliError(5, f"下载的音频过小（{size} 字节），可能被风控")

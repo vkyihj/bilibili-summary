@@ -31,6 +31,15 @@ import uuid
 PLACEHOLDERS = ("{audio}", "{out}", "{lang}")
 
 
+class AsrError(Exception):
+    """带退出码的错误：6 未配置 / 7 执行或接口失败。"""
+
+    def __init__(self, code: int, msg: str):
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+
+
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
@@ -46,27 +55,27 @@ def run_local(audio: str, out_prefix: str) -> None:
         print(f"   执行：{cmd}", file=sys.stderr)
         p = subprocess.run(cmd, shell=True)
         if p.returncode != 0:
-            raise SystemExit(f"❌ ASR 命令失败（退出码 {p.returncode}）")
+            raise AsrError(7, f"❌ ASR 命令失败（退出码 {p.returncode}）")
         return
 
     binary = env("ASR_BIN") or shutil.which("whisper-cli") or ""
     if not binary:
-        raise SystemExit(
+        raise AsrError(6,
             "❌ 找不到 whisper-cli。二选一：\n"
             "   1) 在 config.sh 的 ASR_BIN 填绝对路径\n"
             "   2) 改用 ASR_ENGINE=cloud")
     model = env("ASR_MODEL_PATH")
     if not model:
-        raise SystemExit("❌ ASR_MODEL_PATH 为空（whisper.cpp 的 ggml 模型路径）")
+        raise AsrError(6, "❌ ASR_MODEL_PATH 为空（whisper.cpp 的 ggml 模型路径）")
     if not os.path.exists(model):
-        raise SystemExit(f"❌ 模型文件不存在：{model}")
+        raise AsrError(6, f"❌ 模型文件不存在：{model}")
 
     cmd = [binary, "-m", model, "-f", audio, "-l", lang,
            "-otxt", "-of", out_prefix, "-nt"]
     print("   执行：" + " ".join(cmd), file=sys.stderr)
     p = subprocess.run(cmd)
     if p.returncode != 0:
-        raise SystemExit(f"❌ whisper-cli 失败（退出码 {p.returncode}）")
+        raise AsrError(7, f"❌ whisper-cli 失败（退出码 {p.returncode}）")
 
 
 def run_cloud(audio: str) -> str:
@@ -74,7 +83,7 @@ def run_cloud(audio: str) -> str:
     key = env("ASR_API_KEY")
     model = env("ASR_MODEL", "whisper-1")
     if not (base and key):
-        raise SystemExit("❌ 云端 ASR 未配置：ASR_BASE_URL / ASR_API_KEY")
+        raise AsrError(6, "❌ 云端 ASR 未配置：ASR_BASE_URL / ASR_API_KEY")
 
     url = base.rstrip("/") + "/audio/transcriptions"
     boundary = "----bili" + uuid.uuid4().hex
@@ -111,14 +120,14 @@ def run_cloud(audio: str) -> str:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise SystemExit("❌ ASR 接口 HTTP %s：%s" %
+        raise AsrError(7, "❌ ASR 接口 HTTP %s：%s" %
                          (e.code, e.read().decode("utf-8", "replace")[:300]))
     except urllib.error.URLError as e:
-        raise SystemExit(f"❌ 连不上 ASR 端点：{e.reason}")
+        raise AsrError(7, f"❌ 连不上 ASR 端点：{e.reason}")
 
     text = (data.get("text") or "").strip()
     if not text:
-        raise SystemExit("❌ ASR 返回空文本：" + json.dumps(data, ensure_ascii=False)[:200])
+        raise AsrError(7, "❌ ASR 返回空文本：" + json.dumps(data, ensure_ascii=False)[:200])
     return text
 
 
@@ -129,10 +138,10 @@ def main() -> int:
     args = ap.parse_args()
 
     if env("ASR_ENABLE", "0") != "1":
-        raise SystemExit("❌ config.sh 里 ASR_ENABLE=0")
+        raise AsrError(6, "❌ config.sh 里 ASR_ENABLE=0")
 
     if not os.path.exists(args.audio):
-        raise SystemExit(f"❌ 音频不存在：{args.audio}")
+        raise AsrError(2, f"❌ 音频不存在：{args.audio}")
 
     engine = (env("ASR_ENGINE", "local") or "local").lower()
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -149,11 +158,15 @@ def main() -> int:
     run_local(args.audio, prefix)
     txt = prefix + ".txt"
     if not os.path.exists(txt):
-        raise SystemExit(f"❌ 没找到输出文件 {txt}（检查 whisper-cli 参数）")
+        raise AsrError(7, f"❌ 没找到输出文件 {txt}（检查 whisper-cli 参数）")
     os.replace(txt, args.out)
     print(f"✅ {args.out}", file=sys.stderr)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except AsrError as e:
+        print(e.msg, file=sys.stderr)
+        sys.exit(e.code)

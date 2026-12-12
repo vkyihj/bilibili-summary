@@ -373,6 +373,9 @@ bili config set ASR_CMD 'my-asr --in {audio} --out {out} --lang {lang}'
 
 占位符：`{audio}` 为 16 kHz 单声道 wav，`{out}` 为输出文件前缀，`{lang}` 为识别语言。
 
+若下载音频返回 `HTTP 403`：这是 B站 CDN 的防盗链或地区限制，接口解析本身已成功；
+换网络或代理后重试，与 ASR 配置无关。
+
 ## 安全说明
 
 1. `config.sh` 已列入 `.gitignore`，不会进入版本库；仓库只跟踪 `config.example.sh`。
