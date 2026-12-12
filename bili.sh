@@ -236,9 +236,13 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   dim "  标题：${TITLE:-（未知）}"
   dim "  官方总结：$([ "${HAS_SUMMARY:-0}" = "1" ] && echo "有" || echo "无")"
   dim "  字幕：$([ "${HAS_TRANSCRIPT:-0}" = "1" ] && echo "有" || echo "无")"
-  if [ -n "${PAGE:-}" ]; then
-    dim "  分P：P${PAGE}${PART:+ · ${PART}}"
-  fi
+  case "${PAGES:-1}" in
+    ""|*[!0-9]*) : ;;
+    *)
+      if [ "${PAGES:-1}" -gt 1 ]; then
+        dim "  分P：P${PAGE:-1} / 共 ${PAGES} P${PART:+ · ${PART}}"
+      fi ;;
+  esac
   case "${CHAPTERS:-0}" in
     ""|*[!0-9]*) : ;;
     *) [ "${CHAPTERS:-0}" -gt 0 ] && dim "  章节：${CHAPTERS} 段" ;;

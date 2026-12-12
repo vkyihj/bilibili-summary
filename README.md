@@ -95,7 +95,7 @@ LLM 是否启用只问一次（或用 `--llm` / `--no-llm` 直接指定），不
   "results": [{
     "target": "BV1...", "ok": true, "bvid": "BV1...", "title": "...",
     "outdir": "...", "duration": 812, "has_summary": false,
-    "has_transcript": true, "chapters": 8,
+    "has_transcript": true, "chapters": 8, "pages": 1,
     "summary_path": "", "transcript_path": "...", "transcript_ts_path": "...",
     "llm_path": ".../summary_llm_notes.md", "reason": "",
     "exit": 0, "elapsed_sec": 12

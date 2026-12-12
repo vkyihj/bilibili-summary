@@ -511,6 +511,7 @@ def main() -> int:
             "coverage": round(cov, 3), "judge": judge, "lan": lan,
             "duration": dur, "reason": "",
             "page": page.get("page") or 1,
+            "pages": len(pages) or 1,
             "part": page.get("part") or "",
         }
 
