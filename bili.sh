@@ -182,7 +182,7 @@ asr_flow() {        # $1=outdir $2=bvid $3=title
 
 summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   local target="${1:-}" llm_pref="${2:-}" mode_pref="${3:-}" page_pref="${4:-}" outdir rc
-  LAST_OUTDIR=""; LAST_LLM_PATH=""
+  LAST_OUTDIR=""; LAST_LLM_PATH=""; LAST_PAGE="$page_pref"
   if [ -z "$target" ]; then
     read -r -p "BV号 / 链接 / b23.tv 短链：" target
   fi
@@ -323,13 +323,13 @@ summarize_pages() {  # $1=目标 $2=LLM 偏好 $3=模式 $4=页码 spec（all / 
 
 json_record() {   # $1=target $2=exit $3=秒数 [$4=序号]
   [ "${JSON_MODE:-0}" = "1" ] || return 0
-  local seq outdir="${LAST_OUTDIR:-}" llm="${LAST_LLM_PATH:-}"
+  local seq outdir="${LAST_OUTDIR:-}" llm="${LAST_LLM_PATH:-}" page="${LAST_PAGE:-}"
   seq="${4:-}"
   if [ -z "$seq" ]; then
     JSON_SEQ=$((JSON_SEQ + 1))
     seq=$(printf '%04d' "$JSON_SEQ")
   fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$outdir" "$llm" > "$JSON_TMP_DIR/$seq.meta"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$outdir" "$llm" "$page" > "$JSON_TMP_DIR/$seq.meta"
   if [ -n "$outdir" ] && [ -f "$outdir/result.json" ]; then
     cp "$outdir/result.json" "$JSON_TMP_DIR/$seq.result.json"
   fi
@@ -359,6 +359,24 @@ batch_collect() {   # 交互：逐行读入，空行开始
     warn "没有输入"
     return 1
   fi
+
+  echo
+  echo "分P 处理方式："
+  echo "  1) 不展开，每个视频只处理默认页"
+  echo "  2) 全部分P"
+  echo "  3) 指定页码（如 1,3-5）"
+  read -r -p "  选择 [1]：" page_choice
+  _pages=""
+  case "${page_choice:-1}" in
+    2) _pages="all" ;;
+    3) read -r -p "  页码：" _pages
+       if [ -z "$_pages" ]; then
+         warn "没有输入页码，按默认页处理"
+         _pages=""
+       fi ;;
+    *) : ;;
+  esac
+
   batch_summarize "" "" "${all[@]}"
 }
 
@@ -413,30 +431,61 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     fi
   fi
 
-  local total=${#list[@]} i=0 good=0 bad=0 t t0 rc idx log
+  # 展开成任务：target|page，page 为空表示按默认页
+  local -a tasks=()
+  local spec="${_pages:-${_page:-}}" t p plist rc_expand
+  if [ -n "$spec" ]; then
+    dim "   展开分P：$spec"
+    for t in "${list[@]}"; do
+      plist="$("$PY" "$PROJECT_DIR/bin/bili_api.py" --list-pages "$t" --pages "$spec" 2>/dev/null)"
+      rc_expand=$?
+      if [ "$rc_expand" -ne 0 ] || [ -z "$plist" ]; then
+        warn "分P 展开失败，已跳过：$t"
+        failed+=("$t")
+        continue
+      fi
+      while IFS=$'\t' read -r p part; do
+        [ -n "$p" ] && tasks+=("$t|$p")
+      done <<< "$plist"
+    done
+  else
+    for t in "${list[@]}"; do
+      tasks+=("$t|")
+    done
+  fi
+
+  local total=${#tasks[@]} i=0 good=0 bad=0 t0 rc idx log entry pg label
+  if [ "$total" -eq 0 ]; then
+    warn "没有可执行的任务"
+    for t in "${failed[@]}"; do dim "   跳过：$t"; done
+    return 1
+  fi
+
   IN_BATCH=1
   echo
-  echo "${C_B}共 ${total} 个视频${C_OFF}  ${C_DIM}模式 ${mode:-${LLM_MODE:-brief}}${C_OFF}"
+  echo "${C_B}共 ${total} 个任务${C_OFF}  ${C_DIM}模式 ${mode:-${LLM_MODE:-brief}}${C_OFF}"
   if [ "${JOBS:-1}" -gt 1 ]; then
     dim "   并发 $JOBS（日志：$CACHE_DIR/logs）"
     mkdir -p "$CACHE_DIR/logs"
     BATCH_PIDS=(); BATCH_NAMES=(); BATCH_FAILED=()
     BATCH_GOOD=0; BATCH_BAD=0
-    for t in "${list[@]}"; do
+    for entry in "${tasks[@]}"; do
       i=$((i + 1))
+      t="${entry%%|*}"; pg="${entry#*|}"
+      label="$t"; [ -n "$pg" ] && label="$t P$pg"
       while [ "${#BATCH_PIDS[@]}" -ge "$JOBS" ]; do
         batch_wait_one || break
       done
       idx=$(printf '%04d' "$i")
       log="$CACHE_DIR/logs/$(date +%Y%m%d-%H%M%S)-$idx.log"
-      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
+      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$label" "$C_OFF"
       (
         t0=$(date +%s)
-        summarize_target "$t" "$pref" "$mode" >"$log" 2>&1; rc=$?
+        summarize_target "$t" "$pref" "$mode" "$pg" >"$log" 2>&1; rc=$?
         json_record "$t" "$rc" "$(( $(date +%s) - t0 ))" "$idx"
         exit "$rc"
       ) &
-      BATCH_PIDS+=("$!"); BATCH_NAMES+=("$t")
+      BATCH_PIDS+=("$!"); BATCH_NAMES+=("$label")
     done
     while [ "${#BATCH_PIDS[@]}" -gt 0 ]; do
       batch_wait_one || break
@@ -445,17 +494,19 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     for t in "${BATCH_FAILED[@]}"; do failed+=("$t"); done
     dim "   任务日志：$CACHE_DIR/logs"
   else
-    for t in "${list[@]}"; do
+    for entry in "${tasks[@]}"; do
       i=$((i + 1))
+      t="${entry%%|*}"; pg="${entry#*|}"
+      label="$t"; [ -n "$pg" ] && label="$t P$pg"
       echo
-      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
+      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$label" "$C_OFF"
       t0=$(date +%s)
-      summarize_target "$t" "$pref" "$mode"; rc=$?
+      summarize_target "$t" "$pref" "$mode" "$pg"; rc=$?
       json_record "$t" "$rc" "$(( $(date +%s) - t0 ))"
       if [ "$rc" -eq 0 ]; then
         good=$((good + 1))
       else
-        bad=$((bad + 1)); failed+=("$t")
+        bad=$((bad + 1)); failed+=("$label")
       fi
     done
   fi
@@ -680,9 +731,6 @@ case "$cmd" in
     esac
     if [ ${#_targets[@]} -eq 0 ]; then
       err "没有输入 BV 号或链接"; exit 2
-    elif [ ${#_targets[@]} -gt 1 ] && { [ -n "${_page:-}" ] || [ -n "${_pages:-}" ]; }; then
-      err "批量暂不支持分P选择，请先单独处理"
-      exit 2
     elif [ ${#_targets[@]} -eq 1 ] && { [ -n "${_page:-}" ] || [ -n "${_pages:-}" ]; }; then
       summarize_pages "${_targets[0]}" "$_pref" "${_mode:-}" "${_pages:-$_page}"; _rc=$?
     elif [ ${#_targets[@]} -eq 1 ]; then

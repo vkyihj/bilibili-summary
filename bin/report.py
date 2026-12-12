@@ -34,9 +34,9 @@ def build_item(meta_path: str, mode: str) -> dict:
     with open(meta_path, encoding="utf-8") as f:
         line = f.readline().rstrip("\n")
     parts = line.split("\t")
-    while len(parts) < 5:
+    while len(parts) < 6:
         parts.append("")
-    target, exit_s, elapsed_s, outdir, llm_path = parts[:5]
+    target, exit_s, elapsed_s, outdir, llm_path, page_s = parts[:6]
 
     try:
         code = int(exit_s)
@@ -61,6 +61,7 @@ def build_item(meta_path: str, mode: str) -> dict:
         "transcript_path": "",
         "transcript_ts_path": "",
         "llm_path": llm_path,
+        "page": int(page_s) if page_s.isdigit() else None,
         "reason": "",
         "part": "",
         "exit": code,
