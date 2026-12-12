@@ -64,6 +64,8 @@ bili BV1xxxxxxxxx --mode notes  # 指定本次输出结构（产物按模式分�
 bili BV1xxxxxxxxx --mode comment # 评论区复习版，适合看完后查漏补缺
 bili BV1x BV2y BV3z           # 批量总结（空格/逗号分隔，自动去重）
 bili BV1x BV2y --llm          # 批量时统一用自己的 LLM 总结
+bili BV1xxxxxxxxx --json | python3 -m json.tool   # 机器可读输出
+bili BV1xxxxxxxxx --retries 0                     # 本次不重试（默认 2 次）
 bili https://b23.tv/xxxxxxx   # 支持完整链接与短链
 bili config                   # 交互式修改配置
 bili config list              # 查看配置（密钥脱敏）
@@ -75,6 +77,27 @@ bili doctor                   # 环境自检
 
 批量时按顺序逐个处理：单个失败不会中断后面的，重复目标自动去掉，结尾汇总成功与失败。
 LLM 是否启用只问一次（或用 `--llm` / `--no-llm` 直接指定），不会每个视频都弹一次询问。
+
+加 `--json` 时 stdout 只输出一个 JSON 对象，进度与错误全部走 stderr，单条与批量结构一致：
+
+```json
+{
+  "ok": true, "generated_at": "...", "mode": "notes", "count": 2,
+  "results": [{
+    "target": "BV1...", "ok": true, "bvid": "BV1...", "title": "...",
+    "outdir": "...", "duration": 812, "has_summary": false,
+    "has_transcript": true, "chapters": 8,
+    "summary_path": "", "transcript_path": "...", "transcript_ts_path": "...",
+    "llm_path": ".../summary_llm_notes.md", "reason": "",
+    "exit": 0, "elapsed_sec": 12
+  }]
+}
+```
+
+失败条目也会出现（`ok=false`、`exit` 为实际退出码）。
+
+`--retries N` 同时覆盖 LLM 与 B站接口的重试次数：默认 2，`0` 表示不重试；
+非法值在参数解析阶段直接报错。
 
 ### 总结来源与 LLM 的三种控制方式
 

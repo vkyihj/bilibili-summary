@@ -29,6 +29,18 @@ else
   C_OK=; C_WARN=; C_ERR=; C_DIM=; C_B=; C_OFF=
 fi
 
+JSON_MODE=0
+for _arg in "$@"; do
+  [ "$_arg" = "--json" ] && JSON_MODE=1
+done
+if [ "$JSON_MODE" = "1" ]; then
+  exec 3>&1
+  exec 1>&2
+  JSON_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bili-json.XXXXXX")" || exit 1
+  JSON_SEQ=0
+  trap 'rm -rf "$JSON_TMP_DIR"' EXIT
+fi
+
 ok()   { printf '%s✅%s %s\n' "$C_OK" "$C_OFF" "$*"; }
 warn() { printf '%s⚠️ %s%s\n' "$C_WARN" "$*" "$C_OFF"; }
 err()  { printf '%s❌ %s%s\n' "$C_ERR" "$*" "$C_OFF" >&2; }
@@ -58,6 +70,7 @@ load_config() {
   . "$CONFIG"
   export OUTPUT_DIR CACHE_DIR
   export BILI_COOKIE BILI_SESSDATA BILI_BILI_JCT BILI_DEDEUSERID BILI_BUVID3 BILI_BUVID4
+  export BILI_RETRIES
   export LLM_ENABLE LLM_BASE_URL LLM_API_KEY LLM_MODEL LLM_TEMPERATURE \
          LLM_MAX_TOKENS LLM_TIMEOUT LLM_RETRIES LLM_ON_OFFICIAL LLM_MODE LLM_STYLE LLM_THINKING \
          LLM_REASONING_EFFORT LLM_EXTRA_BODY \
@@ -84,10 +97,12 @@ usage() {
 ${C_B}B站视频总结${C_OFF}
 
   bili                          交互菜单（未设别名时用 bash bili.sh）
-  bili <BV号|链接> [--llm|--no-llm] [--mode M]
+  bili <BV号|链接> [--llm|--no-llm] [--mode M] [--json] [--retries N]
                                 直接总结；--llm 强制再跑自己的 LLM；
                                 --mode 指定 brief/notes/comment/narrative/qa
   bili <BV1> <BV2> ... [选项]   批量总结（自动去重，失败的继续跑后面的）
+                                加 --json 时 stdout 只输出机器可读结果
+                                --retries N 覆盖 LLM 与 B站接口的重试次数（0 关闭）
   bili config [list|set]        改配置 / 看配置
   bili doctor                   环境自检
 
@@ -134,6 +149,7 @@ llm_summarize() {   # $1=outdir $2=title $3=源文件 $4=模式（可空，回�
         --in "$src" --out "$out" --title "$title" \
         --duration "${DURATION:-0}" --mode "$mode" "${chap_args[@]}"; then
     ok "已生成 $out"
+    LAST_LLM_PATH="$out"
   else
     err "LLM 总结失败（上面的报错为准）"
   fi
@@ -161,6 +177,7 @@ asr_flow() {        # $1=outdir $2=bvid $3=title
 
 summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   local target="${1:-}" llm_pref="${2:-}" mode_pref="${3:-}" outdir rc
+  LAST_OUTDIR=""; LAST_LLM_PATH=""
   if [ -z "$target" ]; then
     read -r -p "BV号 / 链接 / b23.tv 短链：" target
   fi
@@ -178,6 +195,7 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
     *) err "接口异常（退出码 $rc）"; return "$rc" ;;
   esac
   [ -z "$outdir" ] && { err "没有拿到产物目录"; return 1; }
+  LAST_OUTDIR="$outdir"
 
   local OK=0 HAS_SUMMARY=0 HAS_TRANSCRIPT=0 TITLE="" REASON="" \
         TRANSCRIPT_PATH="" TRANSCRIPT_TS_PATH="" SUMMARY_PATH="" BVID="" DURATION=0
@@ -218,6 +236,26 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
     dim "   想转写：菜单 2 → 启用 ASR（ASR_ENABLE=1），或改用一个有字幕的视频"
   fi
   return 4
+}
+
+# ---------------------------------------------------------------- JSON 汇总
+
+json_record() {   # $1=target $2=exit $3=秒数
+  [ "${JSON_MODE:-0}" = "1" ] || return 0
+  local seq outdir="${LAST_OUTDIR:-}" llm="${LAST_LLM_PATH:-}"
+  JSON_SEQ=$((JSON_SEQ + 1))
+  seq=$(printf '%04d' "$JSON_SEQ")
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$outdir" "$llm" > "$JSON_TMP_DIR/$seq.meta"
+  if [ -n "$outdir" ] && [ -f "$outdir/result.json" ]; then
+    cp "$outdir/result.json" "$JSON_TMP_DIR/$seq.result.json"
+  fi
+}
+
+emit_json() {
+  [ "${JSON_MODE:-0}" = "1" ] || return 0
+  "$PY" "$PROJECT_DIR/bin/report.py" --dir "$JSON_TMP_DIR" \
+        --mode "${_mode:-${LLM_MODE:-}}" >&3
+  rm -rf "$JSON_TMP_DIR"
 }
 
 # ---------------------------------------------------------------- 批量
@@ -269,14 +307,17 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     fi
   fi
 
-  local total=${#list[@]} i=0 good=0 bad=0 t
+  local total=${#list[@]} i=0 good=0 bad=0 t t0 rc
   echo
   echo "${C_B}共 ${total} 个视频${C_OFF}  ${C_DIM}模式 ${mode:-${LLM_MODE:-brief}}${C_OFF}"
   for t in "${list[@]}"; do
     i=$((i + 1))
     echo
     printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$t" "$C_OFF"
-    if summarize_target "$t" "$pref" "$mode"; then
+    t0=$(date +%s)
+    summarize_target "$t" "$pref" "$mode"; rc=$?
+    json_record "$t" "$rc" "$(( $(date +%s) - t0 ))"
+    if [ "$rc" -eq 0 ]; then
       good=$((good + 1))
     else
       bad=$((bad + 1)); failed+=("$t")
@@ -418,16 +459,23 @@ case "$cmd" in
   *)
     _targets=()
     _pref=""
+    _mode=""
+    _retries=""
     _need_mode=0
+    _need_retries=0
     for _a in "$@"; do
       case "$_a" in
         --llm)    _pref=always ;;
         --no-llm) _pref=never ;;
+        --json)   : ;;
         --mode)   _need_mode=1 ;;
+        --retries) _need_retries=1 ;;
         -h|--help) usage; exit 0 ;;
         -*) err "未知选项：$_a"; exit 2 ;;
         *)
-          if [ "$_need_mode" = "1" ]; then
+          if [ "$_need_retries" = "1" ]; then
+            _retries="$_a"; _need_retries=0
+          elif [ "$_need_mode" = "1" ]; then
             _mode="$_a"; _need_mode=0
           else
             _targets+=("$_a")
@@ -435,7 +483,17 @@ case "$cmd" in
       esac
     done
     if [ "${_need_mode:-0}" = "1" ]; then
-      err "--mode 缺少取值（brief/notes/narrative/qa）"; exit 2
+      err "--mode 缺少取值（brief/notes/comment/narrative/qa）"; exit 2
+    fi
+    if [ "${_need_retries:-0}" = "1" ]; then
+      err "--retries 缺少取值（0 表示不重试）"; exit 2
+    fi
+    if [ -n "${_retries:-}" ]; then
+      case "$_retries" in
+        *[!0-9]*) err "--retries 只能是 0 或正整数：$_retries"; exit 2 ;;
+      esac
+      export LLM_RETRIES="$_retries"
+      export BILI_RETRIES="$_retries"
     fi
     case "${_mode:-}" in
       ""|brief|notes|comment|narrative|qa) ;;
@@ -444,9 +502,13 @@ case "$cmd" in
     if [ ${#_targets[@]} -eq 0 ]; then
       err "没有输入 BV 号或链接"; exit 2
     elif [ ${#_targets[@]} -eq 1 ]; then
-      summarize_target "${_targets[0]}" "$_pref" "${_mode:-}"
+      _t0=$(date +%s)
+      summarize_target "${_targets[0]}" "$_pref" "${_mode:-}"; _rc=$?
+      json_record "${_targets[0]}" "$_rc" "$(( $(date +%s) - _t0 ))"
     else
-      batch_summarize "$_pref" "${_mode:-}" "${_targets[@]}"
+      batch_summarize "$_pref" "${_mode:-}" "${_targets[@]}"; _rc=$?
     fi
+    emit_json
+    exit "${_rc:-0}"
     ;;
 esac

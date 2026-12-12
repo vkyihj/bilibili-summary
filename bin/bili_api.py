@@ -92,7 +92,18 @@ def cookie_header() -> str:
 
 # ---------------------------------------------------------------- HTTP
 
-def http_json(url: str, cookie: str, retries: int = 2) -> dict:
+def bili_retries() -> int:
+    """B站接口重试次数，读 BILI_RETRIES，默认 2。"""
+    raw = os.environ.get("BILI_RETRIES", "2").strip()
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        return 2
+
+
+def http_json(url: str, cookie: str, retries: int | None = None) -> dict:
+    if retries is None:
+        retries = bili_retries()
     headers = {
         "User-Agent": UA,
         "Cookie": cookie,
@@ -109,12 +120,14 @@ def http_json(url: str, cookie: str, retries: int = 2) -> dict:
         except urllib.error.HTTPError as e:
             last = e
             if e.code == 412 and attempt < retries:      # 风控，退避
+                log(f"412 风控，重试 {attempt + 1}/{retries}")
                 time.sleep(3 + attempt * 3)
                 continue
             raise BiliError(5, f"HTTP {e.code}（多半是风控，稍后再试）")
         except urllib.error.URLError as e:
             last = e
             if attempt < retries:
+                log(f"网络错误，重试 {attempt + 1}/{retries}（{getattr(e, 'reason', e)}）")
                 time.sleep(2)
                 continue
             raise BiliError(5, f"网络错误：{e.reason}")

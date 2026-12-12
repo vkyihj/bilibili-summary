@@ -45,6 +45,7 @@ SPEC = [
     ("BILI_DEDEUSERID", "B站 DedeUserID", "str"),
     ("BILI_BUVID3", "B站 buvid3（降风控）", "str"),
     ("BILI_BUVID4", "B站 buvid4", "str"),
+    ("BILI_RETRIES", "B站接口重试次数", "int"),
     # LLM
     ("LLM_ENABLE", "启用 LLM 总结（1/0）", "bool"),
     ("LLM_BASE_URL", "LLM 接口地址", "str"),
