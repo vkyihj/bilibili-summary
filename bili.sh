@@ -629,9 +629,14 @@ ask_mode() {   # 设置 ASK_MODE；空串表示用配置默认
   esac
 }
 
-ask_retries() {   # 直接回车沿用配置
-  local v
-  read -r -p "重试次数 [${LLM_RETRIES:-2}]（0 关闭）：" v
+ask_retries() {   # 直接回车沿用配置；每次运行前先恢复配置值
+  local v base
+  base="$("$PY" "$PROJECT_DIR/bin/cfg.py" get LLM_RETRIES 2>/dev/null)"
+  case "$base" in
+    ""|*[!0-9]*) base=2 ;;
+  esac
+  export LLM_RETRIES="$base" BILI_RETRIES="$base"
+  read -r -p "重试次数 [$base]（0 关闭）：" v
   if [ -n "$v" ]; then
     case "$v" in
       *[!0-9]*) warn "不是数字，沿用配置" ;;
