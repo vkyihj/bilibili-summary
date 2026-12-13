@@ -326,6 +326,8 @@ bili config set BILI_COOKIE "SESSDATA=...; bili_jct=...; DedeUserID=...; buvid3=
 
 摘要类任务建议关闭思考，速度与成本更优。
 
+若思考把 `max_tokens` 全部占满、正文为空，工具会自动关闭思考重试一次，并在终端提示；重试仍为空才报错。
+
 其他厂商可通过 `LLM_EXTRA_BODY` 适配，例如：
 
 ```bash

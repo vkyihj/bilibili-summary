@@ -158,7 +158,9 @@ llm_summarize() {   # $1=outdir $2=title $3=源文件 $4=模式（可空，回�
     LAST_LLM_PATH="$out"
   else
     err "LLM 总结失败（上面的报错为准）"
+    return 1
   fi
+  return 0
 }
 
 asr_flow() {        # $1=outdir $2=bvid $3=title
@@ -177,7 +179,7 @@ asr_flow() {        # $1=outdir $2=bvid $3=title
   [ "${KEEP_AUDIO:-0}" = "1" ] || rm -f "$audio"
 
   if [ -n "$title" ] && ask "用 LLM 把转写整理成总结？[Y/n] "; then
-    llm_summarize "$outdir" "$title" "$outdir/transcript.txt"
+    llm_summarize "$outdir" "$title" "$outdir/transcript.txt" || return 1
   fi
 }
 
@@ -256,7 +258,7 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
       local src="${TRANSCRIPT_TS_PATH:-$TRANSCRIPT_PATH}"
       # 没有字幕时，用自己的话重写官方摘要本身
       [ -n "$src" ] || src="$SUMMARY_PATH"
-      llm_summarize "$outdir" "$TITLE" "$src" "$mode_pref"
+      llm_summarize "$outdir" "$TITLE" "$src" "$mode_pref" || return 1
     fi
     return 0
   fi
@@ -264,7 +266,7 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   if [ "${HAS_TRANSCRIPT:-0}" = "1" ]; then
     warn "官方没有 AI 总结，但拿到了逐句字幕"
     if llm_choice "$llm_pref" ask "用 LLM 把字幕整理成总结？[Y/n] "; then
-      llm_summarize "$outdir" "$TITLE" "${TRANSCRIPT_TS_PATH:-$TRANSCRIPT_PATH}" "$mode_pref"
+      llm_summarize "$outdir" "$TITLE" "${TRANSCRIPT_TS_PATH:-$TRANSCRIPT_PATH}" "$mode_pref" || return 1
     fi
     return 0
   fi

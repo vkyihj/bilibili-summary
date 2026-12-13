@@ -255,14 +255,16 @@ def http_post(url: str, key: str, body: dict, timeout: int,
 
 
 def request_body(model: str, messages: list, max_tokens: int,
-                 temperature: float) -> dict:
+                 temperature: float, thinking: str | None = None) -> dict:
     body: dict = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
     }
 
-    thinking = (env("LLM_THINKING", "auto") or "auto").lower()
+    if thinking is None:
+        thinking = env("LLM_THINKING", "auto") or "auto"
+    thinking = thinking.lower()
     effort = env("LLM_REASONING_EFFORT").lower()
 
     if thinking == "off":
@@ -293,6 +295,15 @@ def request_body(model: str, messages: list, max_tokens: int,
     return body
 
 
+def reply_text(data: dict) -> tuple[str, dict]:
+    try:
+        choice = data["choices"][0]
+        text = (choice.get("message") or {}).get("content") or ""
+    except (KeyError, IndexError, TypeError):
+        raise SystemExit("❌ LLM 返回结构异常：" + json.dumps(data, ensure_ascii=False)[:300])
+    return text.strip(), (data.get("usage") or {})
+
+
 def chat(messages: list, max_tokens: int, temperature: float) -> str:
     base = env("LLM_BASE_URL")
     key = env("LLM_API_KEY")
@@ -300,25 +311,29 @@ def chat(messages: list, max_tokens: int, temperature: float) -> str:
     if not (base and model):
         raise SystemExit("❌ LLM 未配置：请在 config.sh 填 LLM_BASE_URL / LLM_MODEL（以及 LLM_API_KEY）")
 
+    thinking = (env("LLM_THINKING", "auto") or "auto").lower()
     body = request_body(model, messages, max_tokens, temperature)
     data = http_post(base.rstrip("/") + "/chat/completions", key, body,
                      cfg_int("LLM_TIMEOUT", 300))
+    text, usage = reply_text(data)
 
-    try:
-        choice = data["choices"][0]
-        text = (choice.get("message") or {}).get("content") or ""
-    except (KeyError, IndexError, TypeError):
-        raise SystemExit("❌ LLM 返回结构异常：" + json.dumps(data, ensure_ascii=False)[:300])
+    if not text and thinking != "off":
+        # 思考吃光输出预算时正文会是空的：关掉思考再试一次
+        print("   ⚠️ 模型返回空内容（思考可能占满预算），关闭思考重试一次…",
+              file=sys.stderr)
+        body = request_body(model, messages, max_tokens, temperature,
+                            thinking="off")
+        data = http_post(base.rstrip("/") + "/chat/completions", key, body,
+                         cfg_int("LLM_TIMEOUT", 300))
+        text, usage = reply_text(data)
 
-    text = text.strip()
     if not text:
-        # 思考吃光了输出预算时会出现这种情况
-        usage = data.get("usage") or {}
+        hint = "已尝试关闭思考，仍为空。" if thinking != "off" else "请检查 max_tokens 或模型状态。"
         raise SystemExit(
             "❌ 模型返回空内容"
             f"（completion_tokens={usage.get('completion_tokens')}，"
             f"reasoning_tokens={usage.get('completion_tokens_details', {}).get('reasoning_tokens')}）。"
-            "通常是 max_tokens 太小或思考强度过高。")
+            + hint)
     return text
 
 
