@@ -33,6 +33,7 @@ JSON_MODE=0
 IN_BATCH=0
 JOBS=1
 ASK_MODE=""
+LAST_PAGES=0
 for _arg in "$@"; do
   [ "$_arg" = "--json" ] && JSON_MODE=1
 done
@@ -49,11 +50,11 @@ warn() { printf '%s⚠️ %s%s\n' "$C_WARN" "$*" "$C_OFF"; }
 err()  { printf '%s❌ %s%s\n' "$C_ERR" "$*" "$C_OFF" >&2; }
 dim()  { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
 
-ask() {          # ask "提示" → 返回 0=是 / 1=否
-  local prompt="$1" answer
+ask() {          # ask "提示" [默认值 y|n] → 返回 0=是 / 1=否
+  local prompt="$1" def="${2:-y}" answer
   read -r -p "$prompt" answer || return 1
-  case "${answer:-y}" in
-    y|Y|yes|YES|"") return 0 ;;
+  case "${answer:-$def}" in
+    y|Y|yes|YES) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -122,7 +123,7 @@ EOF
 
 # ---------------------------------------------------------------- 总结一条视频
 
-llm_choice() {      # $1=命令行偏好 always|never|""  $2=配置值  $3=交互提示
+llm_choice() {      # $1=命令行偏好 always|never|""  $2=配置值  $3=交互提示  $4=默认 y|n
   case "${1:-}" in
     always) return 0 ;;
     never)  return 1 ;;
@@ -131,7 +132,7 @@ llm_choice() {      # $1=命令行偏好 always|never|""  $2=配置值  $3=交�
     always) return 0 ;;
     never)  return 1 ;;
   esac
-  [ -t 0 ] && ask "${3:-要用 LLM 再总结一版吗？[y/N] }"
+  [ -t 0 ] && ask "${3:-要用 LLM 再总结一版吗？[y/N] }" "${4:-y}"
 }
 
 llm_summarize() {   # $1=outdir $2=title $3=源文件 $4=模式（可空，回落到 LLM_MODE）
@@ -185,7 +186,7 @@ asr_flow() {        # $1=outdir $2=bvid $3=title
 
 summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   local target="${1:-}" llm_pref="${2:-}" mode_pref="${3:-}" page_pref="${4:-}" outdir rc
-  LAST_OUTDIR=""; LAST_LLM_PATH=""; LAST_PAGE="$page_pref"
+  LAST_OUTDIR=""; LAST_LLM_PATH=""; LAST_PAGE="$page_pref"; LAST_PAGES=0
   if [ -z "$target" ]; then
     read -r -p "BV号 / 链接 / b23.tv 短链：" target
   fi
@@ -204,10 +205,12 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
       echo "   3) 指定页码（如 1,3-5）"
       read -r -p "   选择 [1]：" choice
       case "${choice:-1}" in
-        2) summarize_pages "$target" "$llm_pref" "$mode_pref" all; return $? ;;
+        2) summarize_pages "$target" "$llm_pref" "$mode_pref" all; rc=$?
+           LAST_PAGES=1; return $rc ;;
         3) read -r -p "   页码：" spec
            if [ -z "$spec" ]; then warn "没有输入页码，已取消"; return 1; fi
-           summarize_pages "$target" "$llm_pref" "$mode_pref" "$spec"; return $? ;;
+           summarize_pages "$target" "$llm_pref" "$mode_pref" "$spec"; rc=$?
+           LAST_PAGES=1; return $rc ;;
         *) : ;;
       esac
     fi
@@ -254,7 +257,7 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   if [ "${HAS_SUMMARY:-0}" = "1" ]; then
     ok "官方 AI 总结已保存：${SUMMARY_PATH##*/}"
     if llm_choice "$llm_pref" "${LLM_ON_OFFICIAL:-ask}" \
-                   "官方已有 AI 总结，要再用你自己的 LLM 总结一版吗？[y/N] "; then
+                   "官方已有 AI 总结，要再用你自己的 LLM 总结一版吗？[y/N] " n; then
       local src="${TRANSCRIPT_TS_PATH:-$TRANSCRIPT_PATH}"
       # 没有字幕时，用自己的话重写官方摘要本身
       [ -n "$src" ] || src="$SUMMARY_PATH"
@@ -274,7 +277,7 @@ summarize_target() {  # $1=目标 $2=always/never $3=模式（均可空）
   warn "这条视频没有可用的总结或字幕"
   [ -n "${REASON:-}" ] && dim "   原因：$REASON"
   if [ "${ASR_ENABLE:-0}" = "1" ]; then
-    if [ "${AUTO_ASR:-0}" = "1" ] || ask "启用 ASR 转写（可能很慢）？[y/N] "; then
+    if [ "${AUTO_ASR:-0}" = "1" ] || ask "启用 ASR 转写（可能很慢）？[y/N] " n; then
       asr_flow "$outdir" "$BVID" "$TITLE"
       return $?
     fi
@@ -306,7 +309,11 @@ summarize_pages() {  # $1=目标 $2=LLM 偏好 $3=模式 $4=页码 spec（all / 
     if [ "${LLM_ENABLE:-0}" != "1" ]; then
       pref=never
     elif [ -t 0 ]; then
-      ask "对每个分P都用 LLM 总结？[Y/n] " || pref=never
+      if ask "对每个分P都用 LLM 总结？[Y/n] "; then
+        pref=always
+      else
+        pref=never
+      fi
     fi
   fi
 
@@ -364,7 +371,7 @@ emit_json() {
 batch_collect() {   # 交互：逐行读入，空行开始
   echo "${C_B}批量总结${C_OFF}"
   dim "  粘贴 BV 号 / 链接，空格、逗号或换行分隔；空行开始"
-  local line tok
+  local line tok page_choice
   local -a all=()
   while IFS= read -r line; do
     [ -z "${line//[[:space:]]/}" ] && break
@@ -447,7 +454,11 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     if [ "${LLM_ENABLE:-0}" != "1" ]; then
       pref=never
     elif [ -t 0 ]; then
-      ask "对每个视频都用 LLM 再总结一版？[Y/n] " || pref=never
+      if ask "对每个视频都用 LLM 再总结一版？[Y/n] "; then
+        pref=always
+      else
+        pref=never
+      fi
     fi
   fi
 
@@ -461,7 +472,7 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
       rc_expand=$?
       if [ "$rc_expand" -ne 0 ] || [ -z "$plist" ]; then
         warn "分P 展开失败，已跳过：$t"
-        failed+=("$t")
+        tasks+=("$t|!")
         continue
       fi
       while IFS=$'\t' read -r p part; do
@@ -492,13 +503,23 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     for entry in "${tasks[@]}"; do
       i=$((i + 1))
       t="${entry%%|*}"; pg="${entry#*|}"
-      label="$t"; [ -n "$pg" ] && label="$t P$pg"
+      if [ "$pg" = "!" ]; then
+        label="$t（分P展开失败）"
+      else
+        label="$t"; [ -n "$pg" ] && label="$t P$pg"
+      fi
+      idx=$(printf '%04d' "$i")
+      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$label" "$C_OFF"
+      if [ "$pg" = "!" ]; then
+        LAST_OUTDIR=""; LAST_LLM_PATH=""; LAST_PAGE=""
+        json_record "$t" 2 0 "$idx"
+        BATCH_BAD=$((BATCH_BAD + 1)); BATCH_FAILED+=("$t")
+        continue
+      fi
       while [ "${#BATCH_PIDS[@]}" -ge "$JOBS" ]; do
         batch_wait_one || break
       done
-      idx=$(printf '%04d' "$i")
       log="$CACHE_DIR/logs/$(date +%Y%m%d-%H%M%S)-$idx.log"
-      printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$label" "$C_OFF"
       (
         t0=$(date +%s)
         summarize_target "$t" "$pref" "$mode" "$pg" >"$log" 2>&1; rc=$?
@@ -517,9 +538,19 @@ batch_summarize() { # $1=LLM 偏好 always|never|""  $2=模式；其余为目标
     for entry in "${tasks[@]}"; do
       i=$((i + 1))
       t="${entry%%|*}"; pg="${entry#*|}"
-      label="$t"; [ -n "$pg" ] && label="$t P$pg"
+      if [ "$pg" = "!" ]; then
+        label="$t（分P展开失败）"
+      else
+        label="$t"; [ -n "$pg" ] && label="$t P$pg"
+      fi
       echo
       printf '%s──── [%d/%d] %s ────%s\n' "$C_DIM" "$i" "$total" "$label" "$C_OFF"
+      if [ "$pg" = "!" ]; then
+        LAST_OUTDIR=""; LAST_LLM_PATH=""; LAST_PAGE=""
+        json_record "$t" 2 0
+        bad=$((bad + 1)); failed+=("$t")
+        continue
+      fi
       t0=$(date +%s)
       summarize_target "$t" "$pref" "$mode" "$pg"; rc=$?
       json_record "$t" "$rc" "$(( $(date +%s) - t0 ))"
@@ -663,6 +694,8 @@ menu_single() {
   read -r -p "BV号 / 链接 / b23.tv 短链：" target || return 1
   [ -z "$target" ] && { warn "没有输入，已取消"; return 1; }
   echo
+  _pages=""
+  _page=""
   ask_mode
   ask_retries
   summarize_target "$target" "" "$ASK_MODE"
@@ -686,7 +719,7 @@ menu() {
     case "$ch" in
       1) menu_single ;;
       2) batch_collect ;;
-      3) "$PY" "$PROJECT_DIR/bin/cfg.py" menu ;;
+      3) "$PY" "$PROJECT_DIR/bin/cfg.py" menu; load_config ;;
       4) "$PY" "$PROJECT_DIR/bin/cfg.py" list ;;
       5) doctor ;;
       0|q|"") return 0 ;;
@@ -734,6 +767,8 @@ case "$cmd" in
     _need_page=0
     _need_pages=0
     _need_jobs=0
+    _all_p=0
+    _pages_opt=0
     for _a in "$@"; do
       case "$_a" in
         --llm)    _pref=always ;;
@@ -741,9 +776,9 @@ case "$cmd" in
         --json)   : ;;
         --mode)   _need_mode=1 ;;
         --retries) _need_retries=1 ;;
-        --all-p)   _pages="all" ;;
+        --all-p)   _pages="all"; _all_p=1 ;;
         --page)    _need_page=1 ;;
-        --pages)   _need_pages=1 ;;
+        --pages)   _need_pages=1; _pages_opt=1 ;;
         --jobs)    _need_jobs=1 ;;
         -h|--help) usage; exit 0 ;;
         -*) err "未知选项：$_a"; exit 2 ;;
@@ -790,10 +825,19 @@ case "$cmd" in
     if [ -n "${_page:-}" ] && [ -n "${_pages:-}" ]; then
       err "--page 与 --pages/--all-p 不能同时使用"; exit 2
     fi
+    if [ "${_all_p:-0}" = "1" ] && [ "${_pages_opt:-0}" = "1" ]; then
+      err "--all-p 与 --pages 不能同时使用"; exit 2
+    fi
+    if [ -n "${_page:-}" ] && [ "${#_targets[@]}" -gt 1 ]; then
+      err "--page 只能用于单个视频；批量请用 --pages 1,2 或 --all-p"; exit 2
+    fi
     if [ -n "${_page:-}" ]; then
       case "$_page" in
         *[!0-9]*) err "--page 只能是正整数：$_page"; exit 2 ;;
       esac
+      if [ "$_page" -eq 0 ] 2>/dev/null; then
+        err "--page 只能是正整数：$_page"; exit 2
+      fi
     fi
     if [ -n "${_retries:-}" ]; then
       case "$_retries" in
@@ -813,7 +857,9 @@ case "$cmd" in
     elif [ ${#_targets[@]} -eq 1 ]; then
       _t0=$(date +%s)
       summarize_target "${_targets[0]}" "$_pref" "${_mode:-}"; _rc=$?
-      json_record "${_targets[0]}" "$_rc" "$(( $(date +%s) - _t0 ))"
+      if [ "${LAST_PAGES:-0}" != "1" ]; then
+        json_record "${_targets[0]}" "$_rc" "$(( $(date +%s) - _t0 ))"
+      fi
     else
       batch_summarize "$_pref" "${_mode:-}" "${_targets[@]}"; _rc=$?
     fi
