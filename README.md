@@ -394,6 +394,28 @@ bili config set ASR_CMD 'my-asr --in {audio} --out {out} --lang {lang}'
 3. 不建议将整个项目目录同步至云盘或对外分享；更换设备前应删除 `config.sh`。
 4. 凭据泄露等同于账号访问权泄露，请及时在站方退出登录并重新获取。
 
+## 回归测试
+
+全部使用 bash 与 Python 标准库，不联网、不读写真实的 `config.sh` 与 `videos/`：
+
+```bash
+bash tests/regress.sh                      # 50 条断言，约 2 分钟
+python3 tests/check_notes_ts.py --detail   # 核对 notes 时间戳与字幕对应
+```
+
+`tests/regress.sh` 在临时目录里复制一份入口脚本，用 `tests/stubs/` 的替身替换
+`bili_api.py` 与 `summarize.py`，覆盖：
+
+- 参数校验退出码 2；`--json` 字段与失败条目
+- `--llm` 成功 / 失败退出码，模式传递，`llm_path`
+- 批量分P展开失败（串行与 `--jobs 2`）
+- `ask` 默认值 `[y/N]` / `[Y/n]`；批量与单条的 LLM 偏好传递
+- PTY 下多 P 选择（全部分P / 指定页码）与 `--json` 去重
+- 菜单 3 修改配置后的 `load_config` 重载
+
+`tests/check_notes_ts.py` 只读本地产物，检查 `summary_llm_notes.md` 里的每个
+时间戳是否能在同目录 `transcript_ts.txt` 中找到精确对应的字幕行。
+
 ## 项目结构
 
 ```
@@ -409,6 +431,11 @@ bili-summary/
 │   ├── bili_audio.py    # 音频获取与转码
 │   ├── asr.py           # 转写调度
 │   └── summarize.py     # LLM 总结
+├── tests/
+│   ├── regress.sh       # 回归测试（不联网，用 stub 替换网络与 LLM）
+│   ├── check_notes_ts.py # 核对 notes 时间戳与字幕对应
+│   ├── pty_drive.py     # 在伪终端里驱动交互流程
+│   └── stubs/           # bili_api.py / summarize.py 测试替身
 ├── videos/              # 产物（忽略）
 └── cache/               # 缓存（忽略）
 ```
